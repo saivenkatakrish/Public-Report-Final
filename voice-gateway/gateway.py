@@ -15,7 +15,7 @@ LOGGER = logging.getLogger("public_report.live")
 FIREBASE_PROJECT = os.environ.get("PUBLIC_REPORT_FIREBASE_PROJECT", "").strip()
 FIREBASE_APP = initialize_app(options={"projectId": FIREBASE_PROJECT}) if FIREBASE_PROJECT else None
 API_KEY = os.environ.get("PUBLIC_REPORT_GEMINI_API_KEY", "")
-MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+MODEL = "gemini-3.1-flash-live-preview"
 LANGUAGES = {"en": "en-IN", "te": "te-IN", "hi": "hi-IN", "kn": "kn", "ta": "ta-IN", "mr": "mr-IN", "bn": "bn-BD"}
 SESSION_SLOTS = asyncio.Semaphore(1)
 SESSION_SECONDS = 600
@@ -383,8 +383,9 @@ async def voice(websocket: WebSocket):
         except (asyncio.TimeoutError, ValueError):
             await websocket.send_json({"kind": "error", "message": "The live session ended. Tap the mic to start again."})
         except Exception as error:
-            LOGGER.warning("Gemini Live session failed (%s)", type(error).__name__)
             status = getattr(error, "code", None) or getattr(getattr(error, "response", None), "status_code", None)
+            status = str(status) if str(status).isdigit() else "unknown"
+            LOGGER.warning("Gemini Live session failed (%s, code=%s)", type(error).__name__, status)
             if str(status) == "429" or "RESOURCE_EXHAUSTED" in str(error):
                 message = "The Gemini test project reached a usage limit. Check Rate Limit in AI Studio."
             elif str(status) in {"401", "403"}:
