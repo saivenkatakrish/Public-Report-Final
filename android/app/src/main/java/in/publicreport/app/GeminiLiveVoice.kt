@@ -26,13 +26,16 @@ internal class GeminiLiveVoice {
         fun onAudioState()
         fun onTranscript(text: String, resident: Boolean)
         fun onDraft(draft: JSONObject)
-        fun onConfirmed()
+        fun onTurnComplete() = Unit
+        fun onConfirmed(continuous: Boolean)
+        fun onCapturePhoto()
+        fun onReportChoice(another: Boolean)
         fun onError(message: String)
     }
 
     private sealed interface Playback {
         data class Chunk(val bytes: ByteArray) : Playback
-        data object End : Playback
+        data class End(val listen: Boolean) : Playback
         data object Flush : Playback
     }
 
@@ -41,6 +44,8 @@ internal class GeminiLiveVoice {
         @Volatile var socket: WebSocket? = null
         @Volatile var closed = false
         @Volatile var ready = false
+        @Volatile var continuous = false
+        @Volatile var reportAudioPaused = false
         @Volatile var listening = false
         @Volatile var level = 0f
     }
@@ -72,6 +77,7 @@ internal class GeminiLiveVoice {
                     "ready" -> {
                         if (session.ready) return
                         session.ready = true
+                        session.continuous = event.optBoolean("fullReport")
                         setListening(session, true)
                         startPlayback(session)
                         startMicrophone(session)
@@ -80,10 +86,22 @@ internal class GeminiLiveVoice {
                     "output" -> dispatch(session) { onTranscript(event.optString("text"), false) }
                     "draft" -> dispatch(session) { onDraft(event) }
                     "confirmed" -> dispatch(session) {
-                        stop()
-                        onConfirmed()
+                        if (!session.continuous) stop()
+                        else pauseReportAudio(session)
+                        onConfirmed(session.continuous)
                     }
-                    "turn_done" -> enqueue(session, Playback.End)
+                    "capture_photo" -> {
+                        pauseReportAudio(session)
+                        dispatch(session) { onCapturePhoto() }
+                    }
+                    "report_choice" -> {
+                        pauseReportAudio(session)
+                        if (event.has("another")) dispatch(session) { onReportChoice(event.getBoolean("another")) }
+                    }
+                    "turn_done" -> {
+                        dispatch(session) { onTurnComplete() }
+                        enqueue(session, Playback.End(event.optBoolean("listen", true)))
+                    }
                     "interrupt" -> {
                         session.queue.clear()
                         enqueue(session, Playback.Flush)
@@ -123,8 +141,20 @@ internal class GeminiLiveVoice {
         session.socket?.cancel()
     }
 
+    fun sendReportEvent(event: String, waitForReply: Boolean): Boolean {
+        val session = activeSession?.takeIf { it.ready && it.continuous } ?: return false
+        session.reportAudioPaused = !waitForReply
+        setListening(session, false)
+        return session.socket?.send(JSONObject().put("kind", "report_event").put("event", event).toString()) == true
+    }
+
+    private fun pauseReportAudio(session: Session) {
+        session.reportAudioPaused = true
+        setListening(session, false)
+    }
+
     private fun setListening(session: Session, value: Boolean) {
-        if (session.closed || session.listening == value) return
+        if (session.closed || session.listening == value || value && session.reportAudioPaused) return
         session.listening = value
         dispatch(session) { onAudioState() }
     }
@@ -232,14 +262,14 @@ internal class GeminiLiveVoice {
                                 framesWritten += written / 2
                             }
                         }
-                        Playback.End -> {
+                        is Playback.End -> {
                             while (!session.closed &&
                                 (output.playbackHeadPosition.toLong() and 0xffffffffL) < framesWritten &&
                                 session.queue.isEmpty()
                             ) {
                                 Thread.sleep(15)
                             }
-                            if (session.queue.isEmpty()) setListening(session, true)
+                            if (segment.listen && session.queue.isEmpty()) setListening(session, true)
                         }
                         Playback.Flush -> {
                             output.pause()

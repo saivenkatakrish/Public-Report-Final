@@ -15,11 +15,9 @@ internal class ReportHistoryView(
     private val language: ReportLanguage,
     back: () -> Unit,
     private val refresh: () -> Unit,
-    private val track: () -> Unit,
     private val open: (String) -> Unit,
     private val copy: (String) -> Unit,
     private val retryUpload: (String) -> Unit,
-    private val lookup: (String, String) -> Unit,
 ) : CivicPage(context) {
     private val title = header(back)
     private val content = LinearLayout(context).apply { orientation = VERTICAL }
@@ -40,12 +38,14 @@ internal class ReportHistoryView(
         addRow(button("Retry", onClick = refresh), 10, content)
     }
 
-    fun records(locale: String, records: List<JSONObject>, live: Map<String, String>) {
+    fun records(locale: String, records: List<JSONObject>, live: Map<String, String>, liveUnavailable: Boolean = false) {
         prepare(locale)
         val count = records.count { !it.optBoolean("pending") }
         addRow(label("$count submitted  ·  ${records.size - count} waiting to upload", 14, ink = CivicStyle.muted), 0, content)
-        addRow(button("Track by report ID", onClick = track), 9, content)
         addRow(button("Refresh", onClick = refresh), 6, content)
+        if (liveUnavailable) {
+            addRow(label("Some live statuses are unavailable. Showing the last known status.", 14, ink = CivicStyle.muted), 6, content)
+        }
         if (records.isEmpty()) {
             info(language.ui(locale, "empty"), "")
             return
@@ -65,7 +65,6 @@ internal class ReportHistoryView(
             addRow(label(report.optString("landmark"), 15, ink = CivicStyle.muted), 3, card)
             addRow(label(reportDate(report.optString("reportedAt"), locale), 13, ink = CivicStyle.muted), 4, card)
             addRow(badge(state, locale), 7, card)
-            addRow(label(id, 12, ink = CivicStyle.muted), 6, card)
             addRow(button("View report") { open(id) }, 7, card)
             addRow(card, 10, content)
         }
@@ -126,11 +125,6 @@ internal class ReportHistoryView(
         addRow(button("Copy report ID") { copy(id) }, 10, content)
         if (pending) {
             addRow(button(language.ui(locale, "retrySave"), CivicStyle.amber) { retryUpload(id) }, 6, content)
-        } else {
-            val check = button("Check live status", CivicStyle.green) {
-                lookup(id, report.optString("category"))
-            }.apply { isEnabled = !checking }
-            addRow(check, 6, content)
         }
         addRow(button("Back to My Reports", onClick = refresh), 6, content)
     }
