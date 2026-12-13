@@ -118,6 +118,21 @@ class MainActivity : ComponentActivity() {
     private var receiptReport: JSONObject? = null
     private lateinit var startOver: android.widget.Button
 
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) ReportStatusJob.scheduleNow(this)
+    }
+
+    private fun enableResolvedAlerts() {
+        ReportStatusJob.schedule(this)
+        if (hasPermission(Manifest.permission.POST_NOTIFICATIONS) || android.os.Build.VERSION.SDK_INT < 33) {
+            ReportStatusJob.scheduleNow(this)
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (allowed) startVoiceWithGreeting()
         else if (!showingHome && !historyShowing) {
@@ -175,6 +190,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ReportStatusJob.schedule(this)
         volumeControlStream = AudioManager.STREAM_MUSIC
         languageTools = ReportLanguage(this)
         handsFree = HandsFree(this)
@@ -1398,6 +1414,7 @@ class MainActivity : ComponentActivity() {
             else {
                 historyView.records(locale, records, liveStatuses)
                 val uploaded = records.filterNot { it.optBoolean("pending") }
+                if (uploaded.isNotEmpty()) enableResolvedAlerts()
                 var statusUnavailable = false
                 for (batch in uploaded.chunked(3)) {
                     val checked = batch.map { entry ->
