@@ -15,7 +15,7 @@ LOGGER = logging.getLogger("public_report.live")
 FIREBASE_PROJECT = os.environ.get("PUBLIC_REPORT_FIREBASE_PROJECT", "").strip()
 FIREBASE_APP = initialize_app(options={"projectId": FIREBASE_PROJECT}) if FIREBASE_PROJECT else None
 API_KEY = os.environ.get("PUBLIC_REPORT_GEMINI_API_KEY", "")
-MODEL = "gemini-3.8-live"
+MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
 LANGUAGES = {"en": "en-IN", "te": "te-IN", "hi": "hi-IN", "kn": "kn", "ta": "ta-IN", "mr": "mr-IN", "bn": "bn-BD"}
 SESSION_SLOTS = asyncio.Semaphore(1)
 SESSION_SECONDS = 600
