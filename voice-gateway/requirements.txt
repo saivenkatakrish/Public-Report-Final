@@ -1,0 +1,4 @@
+fastapi>=0.115,<1
+firebase-admin>=7.1,<8
+google-genai==3.8.0
+uvicorn[standard]>=0.34,<1

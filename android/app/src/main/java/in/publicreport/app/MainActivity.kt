@@ -361,7 +361,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVoiceWithGreeting() {
-        if (step == Step.DESCRIPTION) say(languageTools.pothole(displayLanguage, "welcome"), autoRecord = true)
+        // The live assistant owns the greeting and every normal spoken reply.
+        if (geminiEnabled) startRecording()
+        else if (step == Step.DESCRIPTION) say(languageTools.pothole(displayLanguage, "welcome"), autoRecord = true)
         else startRecording()
     }
 

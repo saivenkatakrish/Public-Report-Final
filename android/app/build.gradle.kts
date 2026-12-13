@@ -49,8 +49,8 @@ android {
         applicationId = "in.publicreport.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1"
+        versionCode = 12
+        versionName = "1.2"
         buildConfigField("String", "DEFAULT_SERVER", "\"$testServer\"")
         buildConfigField("String", "HOSTED_SERVER", "\"$hostedServer\"")
         buildConfigField("String", "GEMINI_LIVE_SERVER", "\"$liveServer\"")
