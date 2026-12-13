@@ -60,17 +60,20 @@ internal class ReportLanguage(context: Context) {
         return categories.getJSONObject(category).getJSONObject("labels").getString(language)
     }
 
-    fun classify(text: String): String? {
-        val normalized = normalize(text)
+    private fun matchesCategory(normalized: String, category: String): Boolean {
         val padded = " $normalized "
-        return categories.keys().asSequence().filter { category ->
-            val terms = categories.getJSONObject(category).getJSONArray("terms")
-            (0 until terms.length()).any { index ->
-                val term = terms.getString(index)
-                if (english.matches(term)) padded.contains(" $term ") || padded.contains(" ${term}s ")
-                else normalized.contains(term)
-            }
-        }.toList().singleOrNull()
+        val terms = categories.getJSONObject(category).getJSONArray("terms")
+        return (0 until terms.length()).any { index ->
+            val term = terms.getString(index)
+            if (english.matches(term)) padded.contains(" $term ") || padded.contains(" ${term}s ")
+            else normalized.contains(term)
+        }
+    }
+
+    fun isPotholeReport(text: String): Boolean {
+        val words = normalize(text)
+        if (nonReportPhrases.any { " $words ".contains(" ${normalize(it)} ") }) return false
+        return matchesCategory(words, "pothole") || roadHole.containsMatchIn(words)
     }
 
     fun isVague(text: String): Boolean {
@@ -85,6 +88,14 @@ internal class ReportLanguage(context: Context) {
         val english = Regex("[a-z ]+")
         val marathi = Regex("आहे|जवळ|पथदिव|खड्डा")
         val punctuation = Regex("[^\\p{L}\\p{M}\\p{N}]+")
+        val roadHole = Regex("""\b(?:holes? (?:in|on) (?:the |this |our )?road|road has (?:a |some )?holes?)\b""")
+        val nonReportPhrases = listOf(
+            "what is a pothole", "what are potholes", "define pothole", "what does pothole mean",
+            "no pothole", "no potholes", "not a pothole", "if there was a pothole", "what if there is a pothole",
+            "గుంత అంటే ఏమిటి", "గుంత లేదు", "గుంత కాదు", "गड्ढा क्या है", "गड्ढा नहीं है",
+            "ಗುಂಡಿ ಎಂದರೇನು", "ಗುಂಡಿ ಇಲ್ಲ", "பள்ளம் என்றால் என்ன", "பள்ளம் இல்லை",
+            "खड्डा म्हणजे काय", "खड्डा नाही", "গর্ত মানে কী", "গর্ত নেই",
+        )
         val vagueLocations = listOf(
             "here", "there", "near the market", "near the bus stop", "near my house",
             "మార్కెట్ దగ్గర", "బస్ స్టాప్ దగ్గర", "ఇక్కడ", "అక్కడ", "यहाँ", "वहाँ",

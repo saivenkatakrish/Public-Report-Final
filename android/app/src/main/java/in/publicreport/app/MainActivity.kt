@@ -15,8 +15,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import android.widget.EditText
-import android.widget.ArrayAdapter
-import android.widget.Spinner
 import android.widget.Toast
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -39,6 +37,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -60,9 +60,11 @@ class MainActivity : ComponentActivity() {
     private enum class Step { DESCRIPTION, CATEGORY, LANDMARK, ADDRESS_REVIEW, PHOTO, COMPLETE }
 
     private lateinit var languageTools: ReportLanguage
+    private lateinit var handsFree: HandsFree
     private lateinit var recorder: ReportRecorder
     private val geminiLive = GeminiLiveVoice()
     private var geminiAuthJob: Job? = null
+    private var stageReplyTimeout: Job? = null
     private var liveReply = ""
     private var liveInputStarted = false
     private val geminiEnabled get() = BuildConfig.GEMINI_LIVE_SERVER.isNotBlank()
@@ -91,7 +93,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var homeView: ReportHomeView
     private lateinit var reportingView: View
     private var showingHome = true
-    private var latestHomeReport: ReportHomeView.LatestReport? = null
+    private var handledForegroundEntry = false
     private lateinit var voiceView: ReportVoiceView
     private lateinit var editVoiceDescription: android.widget.Button
     private lateinit var repeatVoicePrompt: android.widget.Button
@@ -112,12 +114,12 @@ class MainActivity : ComponentActivity() {
     private var lastDetectedLanguage: String? = null
     private var evidenceState = EvidenceState.READY
     private var evidencePhoto: Bitmap? = null
-    private var verifiedPhoto: String? = null
+    private var commandRetries = 0
     private var receiptReport: JSONObject? = null
     private lateinit var startOver: android.widget.Button
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
-        if (allowed) startRecording()
+        if (allowed) startVoiceWithGreeting()
         else if (!showingHome && !historyShowing) {
             showInstruction(languageTools.deviceMessage(displayLanguage, "mic"))
         }
@@ -158,6 +160,8 @@ class MainActivity : ComponentActivity() {
                 if (file == null) rejectPhoto(EvidenceState.INVALID, languageTools.deviceMessage(displayLanguage, "image"))
                 else checkPhoto(file)
             }
+        } else if (step == Step.PHOTO && camera != null && !showingHome && !historyShowing) {
+            promptPhoto()
         }
     }
     private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -173,6 +177,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
         languageTools = ReportLanguage(this)
+        handsFree = HandsFree(this)
         recorder = ReportRecorder(cacheDir)
         recorder.onCancelled = {
             if (!isDestroyed && ::voiceView.isInitialized) render()
@@ -191,24 +196,9 @@ class MainActivity : ComponentActivity() {
         homeView = ReportHomeView(
             context = this,
             languageTools = languageTools,
-            onReport = {
-                if (!busy && !recorder.isRecording) {
-                    showReportingScreen()
-                    if (step == Step.COMPLETE) resetReport()
-                    if (geminiEnabled && isVoiceStep()) {
-                        tapMic()
-                    } else when (step) {
-                        Step.DESCRIPTION, Step.CATEGORY -> tapMic()
-                        Step.LANDMARK -> deliver("location", autoRecord = true)
-                        Step.ADDRESS_REVIEW -> say(languageTools.address(displayLanguage, "prompt"), autoRecord = true)
-                        Step.PHOTO -> if (evidenceState == EvidenceState.READY && camera == null) requestCamera()
-                        Step.COMPLETE -> Unit
-                    }
-                }
-            },
+            onReport = { beginReporting() },
             onLanguage = { showHomeLanguagePicker() },
             onHistory = { showHistory() },
-            onTrack = { showTracking() },
             onSettings = when {
                 BuildConfig.HOSTED_SERVER.isBlank() -> {
                     {
@@ -225,15 +215,14 @@ class MainActivity : ComponentActivity() {
             language = languageTools,
             back = { leaveHistory() },
             refresh = { showHistory() },
-            track = { showTracking() },
             open = { openHistoryRecord(it) },
             copy = { copyReportId(it) },
             retryUpload = { retryUpload(it) },
-            lookup = { id, category -> lookUpStatus(id, category) },
         )
         historyScroll = scrollingPage(historyView).apply { visibility = View.GONE }
         val root = FrameLayout(this).apply {
             addView(reportingView, FrameLayout.LayoutParams(-1, -1))
+            addView(photoView, FrameLayout.LayoutParams(-1, -1))
             addView(homeView, FrameLayout.LayoutParams(-1, -1))
             addView(historyScroll, FrameLayout.LayoutParams(-1, -1))
         }
@@ -269,8 +258,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        stageReplyTimeout?.cancel()
         geminiAuthJob?.cancel()
         geminiLive.stop()
+        if (transcribing) {
+            voiceRequest++
+            transcribing = false
+            busy = false
+        }
         if (recorder.isRecording) {
             recorder.cancel()
             instruction = ""
@@ -283,6 +278,17 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         if (::voiceView.isInitialized) render()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        homeView.post {
+            if (handledForegroundEntry || !showingHome || historyShowing || busy ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || service.address.isBlank()
+            ) return@post
+            handledForegroundEntry = true
+            if (hasPermission(Manifest.permission.RECORD_AUDIO)) beginReporting()
+        }
     }
 
     override fun onDestroy() {
@@ -304,20 +310,6 @@ class MainActivity : ComponentActivity() {
         reportingView.visibility = View.GONE
         homeView.visibility = View.VISIBLE
         render()
-
-        lifecycleScope.launch {
-            val latest = withContext(Dispatchers.IO) {
-                runCatching { queue.recent().firstOrNull() }.getOrNull()
-            }
-            latestHomeReport = latest?.let { entry ->
-                val report = entry.optJSONObject("report") ?: return@let null
-                ReportHomeView.LatestReport(
-                    category = report.optString("category"),
-                    waitingToUpload = entry.optBoolean("pending"),
-                )
-            }
-            if (showingHome) render()
-        }
     }
 
     private fun showReportingScreen() {
@@ -327,6 +319,34 @@ class MainActivity : ComponentActivity() {
         homeView.visibility = View.GONE
         reportingView.visibility = View.VISIBLE
         render()
+    }
+
+    private fun beginReporting() {
+        if (busy || recorder.isRecording) return
+        showReportingScreen()
+        if (step == Step.COMPLETE) resetReport()
+        if (step == Step.DESCRIPTION || step == Step.CATEGORY) {
+            if (service.address.isBlank()) showSettings()
+            else if (hasPermission(Manifest.permission.RECORD_AUDIO)) startVoiceWithGreeting()
+            else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (geminiEnabled && isVoiceStep()) {
+            tapMic()
+            return
+        }
+        when (step) {
+            Step.DESCRIPTION, Step.CATEGORY -> Unit
+            Step.LANDMARK -> deliver("location", autoRecord = true)
+            Step.ADDRESS_REVIEW -> say(languageTools.address(displayLanguage, "prompt"), autoRecord = true)
+            Step.PHOTO -> if (camera == null) requestCamera() else promptPhoto()
+            Step.COMPLETE -> Unit
+        }
+    }
+
+    private fun startVoiceWithGreeting() {
+        if (step == Step.DESCRIPTION) say(languageTools.pothole(displayLanguage, "welcome"), autoRecord = true)
+        else startRecording()
     }
 
     private fun showHomeLanguagePicker() {
@@ -361,6 +381,7 @@ class MainActivity : ComponentActivity() {
     private fun isVoiceStep() = step != Step.PHOTO && step != Step.COMPLETE
 
     private fun leaveReportingScreen() {
+        stageReplyTimeout?.cancel()
         geminiAuthJob?.cancel()
         geminiLive.stop()
         if (transcribing) {
@@ -430,15 +451,16 @@ class MainActivity : ComponentActivity() {
             language = languageTools,
             back = { leaveReportingScreen() },
             capture = { if (camera == null) requestCamera() else takePhoto() },
-            pick = { gallery.launch("image/*") },
-            retake = { retakePhoto() },
-            confirm = { verifiedPhoto?.takeIf { !busy }?.let(::submitVerifiedPhoto) },
+            pick = {
+                recorder.cancel()
+                cancelReply()
+                gallery.launch("image/*")
+            },
             editLocation = { showTypedAnswer(Step.LANDMARK) },
             editDescription = { showTypedAnswer(Step.DESCRIPTION) },
             retryGps = { requestGpsPermission() },
-            repeat = { deliver("photo") },
+            repeat = { if (camera != null) promptPhoto() else deliver("photo") },
         )
-        page.addRow(photoView, 0)
         receiptView = ReportReceiptView(
             context = this,
             language = languageTools,
@@ -462,8 +484,6 @@ class MainActivity : ComponentActivity() {
         if (showingHome) {
             homeView.bind(
                 locale = preferredLanguage ?: locale,
-                hasDraft = step != Step.DESCRIPTION && step != Step.COMPLETE,
-                latest = latestHomeReport,
                 enabled = !busy && !recording,
             )
         }
@@ -493,7 +513,7 @@ class MainActivity : ComponentActivity() {
                 Step.CATEGORY -> languageTools.pothole(locale, "scope")
                 Step.LANDMARK -> languageTools.prompt(locale, "location")
                 Step.ADDRESS_REVIEW -> languageTools.address(locale, "prompt")
-                else -> languageTools.ui(locale, "summary")
+                else -> languageTools.pothole(locale, "welcome")
             }
             val spokenLanguage = lastDetectedLanguage?.let { code ->
                 val detected = Locale.forLanguageTag(code)
@@ -521,8 +541,8 @@ class MainActivity : ComponentActivity() {
         } else {
             voiceView.stopRecordingDisplay()
         }
-        photoView.visibility = if (step == Step.PHOTO) View.VISIBLE else View.GONE
-        if (step == Step.PHOTO) {
+        photoView.visibility = if (visible && step == Step.PHOTO) View.VISIBLE else View.GONE
+        if (visible && step == Step.PHOTO) {
             photoView.bind(
                 locale, evidenceState, instruction, evidencePhoto, camera != null, busy,
                 (gps?.accuracy ?: Float.MAX_VALUE) > 50 && gpsCapture == null,
@@ -530,10 +550,10 @@ class MainActivity : ComponentActivity() {
         }
         receiptView.visibility = if (step == Step.COMPLETE) View.VISIBLE else View.GONE
         if (step == Step.COMPLETE) receiptReport?.let {
-            receiptView.bind(locale, it, pending, busy, pendingText(locale))
+            receiptView.bind(locale, it, pending, busy, pendingText(locale), instruction)
         }
         startOver.text = languageTools.prompt(locale, "newReport")
-        startOver.visibility = if (reviewing || step == Step.PHOTO || step == Step.COMPLETE) View.VISIBLE else View.GONE
+        startOver.visibility = if (reviewing || step == Step.COMPLETE) View.VISIBLE else View.GONE
         startOver.isEnabled = !busy
     }
 
@@ -620,9 +640,18 @@ class MainActivity : ComponentActivity() {
             .put("description", description)
             .put("landmark", landmark)
             .put("preferred", preferences.getString("home-language", null))
+            .put("fullReport", true)
+        var pendingIssue: JSONObject? = null
         geminiLive.start(BuildConfig.GEMINI_LIVE_SERVER, idToken, draft, object : GeminiLiveVoice.Listener {
             override fun onAudioState() {
-                if (geminiLive.listening) liveInputStarted = false
+                if (geminiLive.listening) {
+                    stageReplyTimeout?.cancel()
+                    liveInputStarted = false
+                    if (step == Step.PHOTO || step == Step.COMPLETE) {
+                        instruction = languageTools.prompt(displayLanguage, "listening") + " " +
+                            handsFree.text(displayLanguage, if (step == Step.PHOTO) "capturePrompt" else "nextPrompt")
+                    }
+                }
                 render()
             }
 
@@ -637,28 +666,66 @@ class MainActivity : ComponentActivity() {
                     lastTranscript = (lastTranscript + text).takeLast(1200)
                 } else {
                     liveReply = (liveReply + text).takeLast(550)
+                    if (step == Step.PHOTO || step == Step.COMPLETE) instruction = liveReply
                 }
                 render()
             }
 
             override fun onDraft(draft: JSONObject) {
-                updateGeminiDraft(draft)
+                if (!isVoiceStep()) return
+                if (description.isBlank()) pendingIssue = draft
+                else updateGeminiDraft(draft)
             }
 
-            override fun onConfirmed() {
-                openPhotoStep()
+            override fun onTurnComplete() {
+                val candidate = pendingIssue ?: return
+                pendingIssue = null
+                if (languageTools.isPotholeReport(lastTranscript) &&
+                    languageTools.isPotholeReport(candidate.optString("description"))
+                ) {
+                    updateGeminiDraft(candidate)
+                } else {
+                    rejectVoiceIssue(candidate.optString("language"))
+                }
+            }
+
+            override fun onConfirmed(continuous: Boolean) {
+                if (description.isBlank() && isVoiceStep()) rejectVoiceIssue()
+                else openPhotoStep(continueVoice = continuous)
+            }
+
+            override fun onCapturePhoto() {
+                if (camera != null && step == Step.PHOTO) takePhoto()
+            }
+
+            override fun onReportChoice(another: Boolean) {
+                if (step == Step.COMPLETE && !pending && !busy) finishReportChoice(another)
             }
 
             override fun onError(message: String) {
-                showInstruction(message)
+                stageReplyTimeout?.cancel()
+                if (showingHome || historyShowing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+                when {
+                    step == Step.PHOTO && !busy && camera != null -> promptPhoto()
+                    step == Step.COMPLETE && !busy && !pending -> askForNextReport()
+                    else -> showInstruction(message)
+                }
             }
         })
         render()
     }
 
+    private fun rejectVoiceIssue(detected: String = "") {
+        geminiLive.stop()
+        liveReply = ""
+        lastTranscript = ""
+        val locale = detected.takeIf(languageTools::supports) ?: displayLanguage
+        say(languageTools.pothole(locale, "scope"), autoRecord = true, locale = locale)
+    }
+
     private fun updateGeminiDraft(draft: JSONObject) {
         val issue = draft.optString("description").trim()
-        if (issue.isBlank() || !isVoiceStep()) return
+        if (!languageTools.isPotholeReport(issue) || !isVoiceStep()) return
         val oldLandmark = landmark
         description = issue
         category = "pothole"
@@ -679,19 +746,20 @@ class MainActivity : ComponentActivity() {
     private fun recognize(file: File) {
         val request = ++voiceRequest
         val recordedStep = step
+        val isCommand = recordedStep == Step.PHOTO || recordedStep == Step.COMPLETE
         val existingLanguage = language
         val selectedLanguage = getPreferences(MODE_PRIVATE).getString("home-language", null)
             ?.takeIf(languageTools::supports)
-        val requestedLanguage = existingLanguage ?: selectedLanguage
+        val requestedLanguage = if (isCommand) displayLanguage else existingLanguage ?: selectedLanguage
         busy = true
         transcribing = true
         showInstruction(languageTools.prompt(displayLanguage, "processing"))
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
-                    val confirmation = recordedStep == Step.ADDRESS_REVIEW
+                    val confirmation = isCommand || recordedStep == Step.ADDRESS_REVIEW
                     val first = transcribeWithTiming(file, requestedLanguage, confirmation)
-                    if (existingLanguage == null && selectedLanguage != null &&
+                    if (!isCommand && existingLanguage == null && selectedLanguage != null &&
                         first?.optString("reason") == "unclear_speech"
                     ) {
                         // Try detection on the same audio when the selected language could not decode it.
@@ -706,12 +774,16 @@ class MainActivity : ComponentActivity() {
             if (request != voiceRequest) return@launch
             busy = false
             transcribing = false
-            if (step != recordedStep || showingHome) {
+            if (step != recordedStep || showingHome || historyShowing) {
                 render()
                 return@launch
             }
             if (result == null) {
                 showInstruction(languageTools.ui(displayLanguage, "voiceError"))
+                return@launch
+            }
+            if (isCommand) {
+                acceptCommand(result.optString("text"))
                 return@launch
             }
             if (result.optString("reason") == "quiet") {
@@ -745,11 +817,8 @@ class MainActivity : ComponentActivity() {
         val locale = language ?: detected
         when (step) {
             Step.DESCRIPTION, Step.CATEGORY -> {
-                val label = languageTools.classify(heard)
-                if (category != "pothole" && label != null && label != "pothole") {
-                    step = Step.CATEGORY
-                    description = heard
-                    say(languageTools.pothole(locale, "scope"), locale = locale)
+                if (!languageTools.isPotholeReport(heard)) {
+                    say(languageTools.pothole(locale, "scope"), autoRecord = spoken, locale = locale)
                     return
                 }
                 language = locale
@@ -788,9 +857,9 @@ class MainActivity : ComponentActivity() {
         say(languageTools.address(locale, "prompt"), autoRecord = spoken)
     }
 
-    private fun openPhotoStep() {
-        if (step != Step.ADDRESS_REVIEW || landmark.isBlank() || busy) return
-        geminiLive.stop()
+    private fun openPhotoStep(continueVoice: Boolean = false) {
+        if (step != Step.ADDRESS_REVIEW || landmark.isBlank() || busy || !languageTools.isPotholeReport(description)) return
+        if (!continueVoice) geminiLive.stop()
         recorder.cancel()
         cancelReply()
         locationView.clearMap()
@@ -843,7 +912,12 @@ class MainActivity : ComponentActivity() {
         say(languageTools.prompt(displayLanguage, key), autoRecord)
     }
 
-    private fun say(message: String, autoRecord: Boolean = false, locale: String = displayLanguage) {
+    private fun say(
+        message: String,
+        autoRecord: Boolean = false,
+        locale: String = displayLanguage,
+        afterSpeech: (() -> Unit)? = null,
+    ) {
         cancelReply()
         val version = replyVersion
         busy = false
@@ -860,10 +934,12 @@ class MainActivity : ComponentActivity() {
             if (version != replyVersion) return@launch
             val active = !showingHome && !historyShowing &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            val heard = active && audio != null && playVoice(audio, version)
-            if (autoRecord && heard && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            if (active && audio != null) playVoice(audio, version)
+            if (active && (autoRecord || afterSpeech != null) && hasPermission(Manifest.permission.RECORD_AUDIO)) {
                 delay(300)
-                if (version == replyVersion) startRecording()
+                if (version == replyVersion && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    if (afterSpeech != null) afterSpeech() else startRecording()
+                }
             }
         }
     }
@@ -961,8 +1037,7 @@ class MainActivity : ComponentActivity() {
             camera = controller
             preview.controller = controller
             cameraUnavailable = false
-            deliver("photo")
-            preview.post { preview.requestRectangleOnScreen(android.graphics.Rect(0, 0, preview.width, preview.height), false) }
+            promptPhoto()
         } catch (_: Exception) {
             closeCamera()
             cameraFailed()
@@ -971,7 +1046,7 @@ class MainActivity : ComponentActivity() {
 
     private fun cameraFailed() {
         cameraUnavailable = true
-        say(languageTools.deviceMessage(displayLanguage, "camera"))
+        speakForReport("camera_unavailable", languageTools.deviceMessage(displayLanguage, "camera"))
     }
 
     private fun closeCamera() {
@@ -981,6 +1056,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun takePhoto() {
+        if (busy || step != Step.PHOTO || showingHome || historyShowing) return
         val controller = camera ?: return
         val photo = runCatching { File.createTempFile("public-photo-", ".jpg", cacheDir) }.getOrNull() ?: return
         preparePhoto()
@@ -996,21 +1072,104 @@ class MainActivity : ComponentActivity() {
     private fun clearPhoto() {
         evidenceState = EvidenceState.READY
         evidencePhoto = null
-        verifiedPhoto = null
     }
 
     private fun preparePhoto() {
+        recorder.cancel()
+        cancelReply()
+        stageReplyTimeout?.cancel()
+        geminiLive.sendReportEvent("photo_checking", waitForReply = false)
         clearPhoto()
         evidenceState = EvidenceState.PREPARING
         busy = true
         showInstruction("")
     }
 
-    private fun retakePhoto() {
-        if (busy) return
-        clearPhoto()
-        render()
-        if (camera == null) requestCamera() else deliver("photo")
+    private fun promptPhoto(prefix: String = "", event: String = "camera_ready") {
+        commandRetries = 0
+        val hint = handsFree.text(displayLanguage, "capturePrompt")
+        speakForReport(event, listOf(prefix, hint).filter(String::isNotBlank).joinToString(" "), listen = true)
+    }
+
+    private fun speakForReport(event: String, message: String, listen: Boolean = false) {
+        stageReplyTimeout?.cancel()
+        cancelReply()
+        liveReply = ""
+        liveInputStarted = false
+        busy = false
+        if (!geminiLive.sendReportEvent(event, waitForReply = listen)) {
+            geminiLive.stop()
+            if (listen) say(message, afterSpeech = ::listenForCommand) else say(message)
+            return
+        }
+        showInstruction(message)
+        if (listen) stageReplyTimeout = lifecycleScope.launch {
+            delay(8_000)
+            if (!geminiLive.listening && !showingHome && !historyShowing && !busy &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            ) {
+                geminiLive.stop()
+                say(message, afterSpeech = ::listenForCommand)
+            }
+        }
+    }
+
+    private fun askForNextReport() {
+        commandRetries = 0
+        val locale = displayLanguage
+        speakForReport("report_saved",
+            languageTools.prompt(locale, "saved") + " " + handsFree.text(locale, "nextPrompt"), listen = true)
+    }
+
+    private fun finishReportChoice(another: Boolean) {
+        resetReport()
+        if (another) beginReporting() else showHomeScreen()
+    }
+
+    private fun listenForCommand() {
+        if (showingHome || historyShowing || busy || recorder.isRecording ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            !hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) return
+        val canListen = when (step) {
+            Step.PHOTO -> camera != null
+            Step.COMPLETE -> !pending
+            else -> false
+        }
+        if (!canListen) return
+        try {
+            recorder.start(automatic = true, confirmation = true) { file ->
+                if (file == null) showInstruction(languageTools.deviceMessage(displayLanguage, "mic"))
+                else if (showingHome || historyShowing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) file.delete()
+                else recognize(file)
+            }
+            val hint = handsFree.text(displayLanguage, if (step == Step.PHOTO) "capturePrompt" else "nextPrompt")
+            showInstruction(languageTools.prompt(displayLanguage, "listening") + " " + hint)
+        } catch (error: Exception) {
+            android.util.Log.w("PublicReportMic", "Could not start voice command: ${error.javaClass.simpleName}")
+            showInstruction(languageTools.deviceMessage(displayLanguage, "mic"))
+        }
+    }
+
+    private fun acceptCommand(heard: String) {
+        val locale = displayLanguage
+        when (step) {
+            Step.PHOTO -> if (handsFree.matches(heard, locale, "capture")) {
+                takePhoto()
+                return
+            }
+            Step.COMPLETE -> if (!pending) {
+                val declined = handsFree.matches(heard, locale, "no")
+                if (declined || languageTools.confirmsAddress(heard, locale)) {
+                    finishReportChoice(!declined)
+                    return
+                }
+            }
+            else -> return
+        }
+        val hint = handsFree.text(locale, if (step == Step.PHOTO) "capturePrompt" else "nextPrompt")
+        if (commandRetries++ == 0) say(languageTools.prompt(locale, "retry") + " " + hint, afterSpeech = ::listenForCommand)
+        else showInstruction(hint)
     }
 
     private fun discardPhoto(photo: File) {
@@ -1020,7 +1179,15 @@ class MainActivity : ComponentActivity() {
 
     private fun rejectPhoto(state: EvidenceState, message: String) {
         evidenceState = state
-        say(message)
+        evidencePhoto = null
+        val event = when (state) {
+            EvidenceState.MISMATCH -> "photo_mismatch"
+            EvidenceState.UNCERTAIN -> "photo_uncertain"
+            EvidenceState.UNAVAILABLE -> "photo_unavailable"
+            else -> "photo_invalid"
+        }
+        if (camera != null && state != EvidenceState.UNAVAILABLE) promptPhoto(message, event)
+        else speakForReport(event, message)
     }
 
     private fun checkPhoto(file: File) {
@@ -1057,13 +1224,7 @@ class MainActivity : ComponentActivity() {
             when (verdict) {
                 "match" -> {
                     evidenceState = EvidenceState.MATCH
-                    verifiedPhoto = image
-                    if (photoView.needsConfirmation) {
-                        busy = false
-                        render()
-                    } else {
-                        submitVerifiedPhoto(image)
-                    }
+                    submitVerifiedPhoto(image)
                 }
                 "mismatch" -> rejectPhoto(EvidenceState.MISMATCH, languageTools.pothole(locale, "mismatch"))
                 "uncertain" -> rejectPhoto(EvidenceState.UNCERTAIN, languageTools.pothole(locale, "uncertain"))
@@ -1118,7 +1279,7 @@ class MainActivity : ComponentActivity() {
         val locale = intake.optString("language")
         val details = intake.optString("description")
         val place = intake.optString("landmark")
-        if (!languageTools.supports(locale) || details.isBlank()) return
+        if (!languageTools.supports(locale) || !languageTools.isPotholeReport(details)) return
         language = locale
         description = details
         landmark = place
@@ -1148,8 +1309,11 @@ class MainActivity : ComponentActivity() {
                     service.submit(report) && queue.save(report, pending = false).let { true }
                 }.getOrDefault(false)
             }
-            if (pending) say(pendingText(displayLanguage))
-            else deliver("saved")
+            if (pending) {
+                speakForReport("report_pending", pendingText(displayLanguage))
+            } else {
+                askForNextReport()
+            }
         }
     }
 
@@ -1172,6 +1336,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resetReport() {
+        stageReplyTimeout?.cancel()
         geminiLive.stop()
         recorder.cancel()
         cancelReply()
@@ -1201,7 +1366,11 @@ class MainActivity : ComponentActivity() {
 
     private fun enterHistory() {
         if (historyShowing) return
-        historyFromHome = showingHome
+        recorder.cancel()
+        stageReplyTimeout?.cancel()
+        geminiLive.stop()
+        cancelReply()
+        if (!historyShowing) historyFromHome = showingHome
         historyShowing = true
         homeView.visibility = View.GONE
         reportingView.visibility = View.GONE
@@ -1226,7 +1395,28 @@ class MainActivity : ComponentActivity() {
             val records = withContext(Dispatchers.IO) { runCatching { queue.recent() }.getOrNull() }
             if (!historyShowing || request != historyRequest) return@launch
             if (records == null) historyView.unavailable(locale)
-            else historyView.records(locale, records, liveStatuses)
+            else {
+                historyView.records(locale, records, liveStatuses)
+                val uploaded = records.filterNot { it.optBoolean("pending") }
+                var statusUnavailable = false
+                for (batch in uploaded.chunked(3)) {
+                    val checked = batch.map { entry ->
+                        async(Dispatchers.IO) {
+                            val report = entry.optJSONObject("report")
+                            val id = report?.optString("id").orEmpty()
+                            val kind = report?.optString("category").orEmpty()
+                            id to runCatching { service.track(id, kind) }.getOrNull()
+                        }
+                    }.awaitAll()
+                    if (!historyShowing || request != historyRequest) return@launch
+                    checked.forEach { (id, status) ->
+                        if (status == null) statusUnavailable = true else liveStatuses[id] = status
+                    }
+                }
+                if (uploaded.isNotEmpty()) {
+                    historyView.records(locale, records, liveStatuses, liveUnavailable = statusUnavailable)
+                }
+            }
         }
     }
 
@@ -1270,64 +1460,6 @@ class MainActivity : ComponentActivity() {
         if (id.isBlank()) return
         (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Report ID", id))
         if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Report ID copied", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun showTracking() {
-        val locale = displayLanguage
-        val codes = listOf("pothole")
-        val fields = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(12), dp(22), 0)
-        }
-        val input = EditText(this).apply {
-            hint = "Full report ID"
-            isSingleLine = true
-        }
-        val categories = Spinner(this).apply {
-            contentDescription = "Complaint category"
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, codes.map {
-                languageTools.label(locale, it)
-            }).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
-        }
-        fields.addView(input)
-        fields.addView(categories)
-        val dialog = AlertDialog.Builder(this).setTitle("Track report")
-            .setView(fields)
-            .setNegativeButton(languageTools.ui(locale, "close"), null)
-            .setPositiveButton("Check status", null)
-            .show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val id = input.text.toString().trim().lowercase(Locale.ROOT)
-            if (!fullId.matches(id)) {
-                input.error = "Enter the full report ID, including dashes"
-            } else {
-                dialog.dismiss()
-                lookUpStatus(id, codes[categories.selectedItemPosition])
-            }
-        }
-    }
-
-    private fun lookUpStatus(id: String, category: String) {
-        val locale = displayLanguage
-        val wait = AlertDialog.Builder(this).setMessage("Checking current status…")
-            .setNegativeButton(languageTools.ui(locale, "close"), null).show()
-        lifecycleScope.launch {
-            val status = withContext(Dispatchers.IO) { runCatching { service.track(id, category) }.getOrNull() }
-            if (!wait.isShowing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
-            wait.dismiss()
-            if (status != null) {
-                liveStatuses[id] = status
-                if (historyShowing && historyDetailId == id) openHistoryRecord(id, refreshStatus = false)
-            }
-            val outcome = status?.let { workflowLabel(it, locale) }
-                ?: "Live status is unavailable. Check the report ID and your connection, or try again later."
-            val dialog = AlertDialog.Builder(this@MainActivity)
-                .setTitle("Report status")
-                .setMessage(outcome)
-                .setPositiveButton(languageTools.ui(locale, "close"), null)
-            if (status == null) dialog.setNeutralButton("Retry") { _, _ -> lookUpStatus(id, category) }
-            dialog.show()
-        }
     }
 
     private fun showSettings() {

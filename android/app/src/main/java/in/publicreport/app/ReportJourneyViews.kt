@@ -17,7 +17,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -25,6 +24,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.camera.view.PreviewView
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -292,62 +292,81 @@ internal class ReportPhotoView(
     back: () -> Unit,
     capture: () -> Unit,
     pick: () -> Unit,
-    retake: () -> Unit,
-    confirm: () -> Unit,
     editLocation: () -> Unit,
     editDescription: () -> Unit,
     retryGps: () -> Unit,
     repeat: () -> Unit,
-) : CivicPage(context) {
-    val preview = PreviewView(context).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
-    private val title = header(back)
-    private val frame = FrameLayout(context).apply { setBackgroundColor(CivicStyle.border) }
+) : FrameLayout(context) {
+    val preview = PreviewView(context).apply {
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        scaleType = PreviewView.ScaleType.FILL_CENTER
+    }
+    private val controls = CivicPage(context).apply {
+        setPadding(dp(16), dp(10), dp(16), dp(14))
+    }
     private val image = ImageView(context).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
         visibility = View.GONE
     }
-    private val panel = card()
-    private val verdict = label("", 18, bold = true)
-    private val message = label("")
-    private val progress = progress()
-    private val captureButton = button("", CivicStyle.green, capture)
-    private val pickButton = button("", onClick = pick)
-    private val retakeButton = button("Retake photo", onClick = retake)
-    private val confirmButton = button("Confirm photo", CivicStyle.green, confirm)
-    private val locationButton = button("", onClick = editLocation)
-    private val descriptionButton = button("", onClick = editDescription)
-    private val gpsButton = button("", onClick = retryGps)
-    private val repeatButton = button("", onClick = repeat)
-    private val reviewBox = CheckBox(context).apply {
-        text = "Review verified photo before sending"
-        minHeight = dp(48)
-        setTextColor(CivicStyle.navy)
-        buttonTintList = ColorStateList.valueOf(CivicStyle.green)
+    private val message = controls.label("", 16, bold = true).apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    val needsConfirmation: Boolean get() = reviewBox.isChecked
+    private val captureButton = controls.button("", CivicStyle.green, capture)
+    private val pickButton = controls.button("", onClick = pick)
+    private val repeatButton = controls.button("", onClick = repeat)
+    private val backButton = controls.button("‹", CivicStyle.navy, back).apply { contentDescription = "Back" }
+    private val options = controls.button("⋮", CivicStyle.navy) {}.apply { contentDescription = "Report options" }
+    private val analyzing = controls.card().apply { gravity = Gravity.CENTER }
+    private val analysisLabel = controls.label("", 16, bold = true).apply { gravity = Gravity.CENTER }
     private var shownImage: Bitmap? = null
+    private var activeLocale = "en"
+    private var canRetryGps = false
 
     init {
-        frame.addView(preview, FrameLayout.LayoutParams(-1, -1))
-        frame.addView(image, FrameLayout.LayoutParams(-1, -1))
-        addView(frame, LayoutParams(-1, dp(280)).apply { topMargin = dp(12) })
-        addRow(captureButton)
-        addRow(pickButton, 6)
-        addRow(reviewBox, 4)
-        addRow(verdict, 0, panel)
-        addRow(message, 5, panel)
-        addProgress(progress, panel)
-        addRow(panel)
-        addRow(retakeButton, 8)
-        addRow(confirmButton, 7)
-        addRow(locationButton, 12)
-        addRow(descriptionButton, 6)
-        addRow(gpsButton, 6)
-        addRow(repeatButton, 6)
+        setBackgroundColor(Color.BLACK)
+        addView(preview, LayoutParams(-1, -1))
+        addView(image, LayoutParams(-1, -1))
+        addView(backButton, LayoutParams(controls.dp(52), -2, Gravity.TOP or Gravity.START))
+        addView(options, LayoutParams(controls.dp(52), -2, Gravity.TOP or Gravity.END))
+        ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        options.setOnClickListener {
+            val actions = mutableListOf(
+                language.ui(activeLocale, "editLocation") to editLocation,
+                language.ui(activeLocale, "editDescription") to editDescription,
+            )
+            if (canRetryGps) actions.add(language.ui(activeLocale, "gpsRetry") to retryGps)
+            android.widget.PopupMenu(context, options).apply {
+                actions.forEachIndexed { index, action -> menu.add(0, index, index, action.first) }
+                setOnMenuItemClickListener { item ->
+                    actions[item.itemId].second()
+                    true
+                }
+                show()
+            }
+        }
+        controls.addRow(message, 0)
+        controls.addRow(LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(captureButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(pickButton, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = controls.dp(8) })
+        })
+        controls.addRow(repeatButton, 4)
+        addView(controls, LayoutParams(-1, -2, Gravity.BOTTOM))
+        controls.addRow(analysisLabel, 0, analyzing)
+        controls.addProgress(controls.progress(), analyzing)
+        addView(analyzing, LayoutParams(-2, -2, Gravity.CENTER).apply {
+            marginStart = controls.dp(18)
+            marginEnd = controls.dp(18)
+        })
     }
 
     fun bind(locale: String, state: EvidenceState, statusText: String, photo: Bitmap?, hasCamera: Boolean, busy: Boolean, gpsRetry: Boolean) {
-        title.text = if (locale == "en") "Add a photograph" else language.ui(locale, "photo")
+        activeLocale = locale
+        canRetryGps = gpsRetry
         image.contentDescription = language.ui(locale, "photo")
         if (shownImage !== photo) {
             image.setImageBitmap(photo)
@@ -355,45 +374,23 @@ internal class ReportPhotoView(
         }
         image.visibility = if (photo == null) View.GONE else View.VISIBLE
         preview.visibility = if (photo == null && hasCamera) View.VISIBLE else View.GONE
-        frame.visibility = if (photo != null || hasCamera) View.VISIBLE else View.GONE
-        verdict.text = when (state) {
-            EvidenceState.READY -> language.ui(locale, "photo")
+        val checking = state == EvidenceState.PREPARING || state == EvidenceState.CHECKING
+        val verdict = when (state) {
+            EvidenceState.READY -> language.prompt(locale, "photo")
             EvidenceState.PREPARING, EvidenceState.CHECKING -> language.pothole(locale, "checking")
-            EvidenceState.MATCH -> verifiedText(locale)
+            EvidenceState.MATCH -> submittingText(locale)
             EvidenceState.MISMATCH -> language.pothole(locale, "mismatch")
             EvidenceState.UNCERTAIN -> language.pothole(locale, "uncertain")
             EvidenceState.UNAVAILABLE -> language.pothole(locale, "unavailable")
             EvidenceState.INVALID -> language.prompt(locale, "retake")
         }
-        message.text = when {
-            state == EvidenceState.MATCH && busy -> submittingText(locale)
-            state == EvidenceState.READY -> statusText.ifBlank { language.prompt(locale, "photo") }
-            else -> statusText.takeUnless { it == verdict.text }.orEmpty()
-        }
-        message.visibility = if (message.text.isBlank()) View.GONE else View.VISIBLE
-        verdict.setTextColor(if (state == EvidenceState.MATCH) CivicStyle.green else CivicStyle.navy)
-        verdict.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        message.text = statusText.ifBlank { verdict }
+        analysisLabel.text = verdict
+        analyzing.visibility = if (checking || state == EvidenceState.MATCH) View.VISIBLE else View.GONE
         captureButton.text = language.prompt(locale, "camera")
         pickButton.text = language.prompt(locale, "pick")
-        if (locale != "en") {
-            retakeButton.text = language.prompt(locale, "camera")
-            confirmButton.text = language.ui(locale, "next")
-        } else {
-            retakeButton.text = "Retake photo"
-            confirmButton.text = "Confirm photo"
-        }
-        locationButton.text = language.ui(locale, "editLocation")
-        descriptionButton.text = language.ui(locale, "editDescription")
-        gpsButton.text = language.ui(locale, "gpsRetry")
-        gpsButton.visibility = if (gpsRetry) View.VISIBLE else View.GONE
         repeatButton.text = language.prompt(locale, "repeat")
-        captureButton.visibility = if (state == EvidenceState.READY || state == EvidenceState.PREPARING) View.VISIBLE else View.GONE
-        retakeButton.visibility = if (!busy && state != EvidenceState.READY) View.VISIBLE else View.GONE
-        confirmButton.visibility = if (!busy && state == EvidenceState.MATCH) View.VISIBLE else View.GONE
-        reviewBox.visibility = if (state == EvidenceState.READY) View.VISIBLE else View.GONE
-        listOf(captureButton, pickButton, reviewBox, locationButton, descriptionButton, gpsButton, repeatButton)
-            .forEach { it.isEnabled = !busy }
+        listOf(captureButton, pickButton, options, repeatButton, backButton).forEach { it.isEnabled = !busy }
     }
 }
 
@@ -441,7 +438,7 @@ internal class ReportReceiptView(
         addRow(homeButton, 8)
     }
 
-    fun bind(locale: String, report: JSONObject, pending: Boolean, busy: Boolean, pendingMessage: String) {
+    fun bind(locale: String, report: JSONObject, pending: Boolean, busy: Boolean, pendingMessage: String, followUp: String) {
         title.text = if (locale == "en") "Report receipt" else language.ui(locale, "id")
         headline.text = when {
             busy -> submittingText(locale)
@@ -459,7 +456,7 @@ internal class ReportReceiptView(
         status.text = when {
             busy -> ""
             pending -> workflowLabel("waiting", locale)
-            else -> workflowLabel("submitted", locale)
+            else -> followUp.ifBlank { workflowLabel("submitted", locale) }
         }
         status.visibility = if (status.text.isBlank()) View.GONE else View.VISIBLE
         progress.visibility = if (busy) View.VISIBLE else View.GONE
@@ -481,16 +478,6 @@ internal class ReportReceiptView(
             stateCard.animate().alpha(1f).setDuration(180).start()
         }
     }
-}
-
-private fun verifiedText(locale: String): String = when (locale) {
-    "te" -> "ఫోటోలో గుంత కనిపించింది"
-    "hi" -> "तस्वीर में गड्ढे की पुष्टि हुई"
-    "kn" -> "ಫೋಟೋದಲ್ಲಿ ಗುಂಡಿ ದೃಢಪಟ್ಟಿದೆ"
-    "ta" -> "படத்தில் பள்ளம் உறுதிசெய்யப்பட்டது"
-    "mr" -> "फोटोमध्ये खड्डा असल्याची खात्री झाली"
-    "bn" -> "ছবিতে রাস্তার গর্ত শনাক্ত হয়েছে"
-    else -> "Pothole verified"
 }
 
 private fun submittingText(locale: String): String = when (locale) {
