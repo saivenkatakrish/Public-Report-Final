@@ -40,7 +40,9 @@ internal class GeminiLiveVoice {
     }
 
     private class Session(val listener: Listener) {
-        val queue = LinkedBlockingQueue<Playback>(320)
+        // Gemini streams a reply faster than it plays, in many small chunks. A fixed 320-chunk cap made long
+        // replies overflow and end the session mid-sentence; one reply is only a few MB even unbounded.
+        val queue = LinkedBlockingQueue<Playback>()
         @Volatile var socket: WebSocket? = null
         @Volatile var closed = false
         @Volatile var ready = false
@@ -160,7 +162,7 @@ internal class GeminiLiveVoice {
     }
 
     private fun enqueue(session: Session, item: Playback) {
-        if (!session.queue.offer(item)) fail(session, "The voice audio could not keep up. Try again.")
+        session.queue.offer(item)
     }
 
     private fun dispatch(session: Session, callback: Listener.() -> Unit) {
@@ -194,6 +196,7 @@ internal class GeminiLiveVoice {
                 if (session.closed) return@thread
                 capture.startRecording()
                 check(capture.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                var stalledSince = 0L
                 while (!session.closed) {
                     val count = capture.read(chunk, 0, chunk.size)
                     check(count > 0)
@@ -206,9 +209,17 @@ internal class GeminiLiveVoice {
                     session.level = (peak / 8000f).coerceIn(0f, 1f)
                     val socket = session.socket ?: break
                     if (socket.queueSize() > 64 * 1024) {
-                        fail(session, "The connection is too slow for live voice. Try again.")
-                        break
+                        // About two seconds of speech is waiting to go out. On mobile data this is usually a
+                        // short stall, so skip this frame and keep the session; give up only if it lasts.
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (stalledSince == 0L) stalledSince = now
+                        if (now - stalledSince > 15_000) {
+                            fail(session, "The connection is too slow for live voice. Try again.")
+                            break
+                        }
+                        continue
                     }
+                    stalledSince = 0L
                     if (!socket.send(chunk.toByteString(0, count - count % 2))) {
                         fail(session, "The live voice connection was interrupted.")
                         break

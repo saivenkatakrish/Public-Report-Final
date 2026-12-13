@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -12,6 +13,7 @@ from google.genai import types
 
 APP = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 LOGGER = logging.getLogger("public_report.live")
+logging.basicConfig(level=logging.INFO)
 FIREBASE_PROJECT = os.environ.get("PUBLIC_REPORT_FIREBASE_PROJECT", "").strip()
 FIREBASE_APP = initialize_app(options={"projectId": FIREBASE_PROJECT}) if FIREBASE_PROJECT else None
 API_KEY = os.environ.get("PUBLIC_REPORT_GEMINI_API_KEY", "")
@@ -230,6 +232,7 @@ async def receive_phone(websocket, session, draft):
     while True:
         message = await websocket.receive()
         if message["type"] == "websocket.disconnect":
+            LOGGER.info("Phone closed the voice connection (code=%s, phase=%s)", message.get("code"), draft.phase)
             return
         text = message.get("text")
         if text and draft.full_report:
@@ -263,6 +266,9 @@ async def receive_model(websocket, session, draft):
         received = False
         async for message in session.receive():
             received = True
+            if message.go_away:
+                # Gemini ends each Live connection after a fixed lifetime and warns shortly before.
+                LOGGER.warning("Gemini sent GoAway (time_left=%s, phase=%s)", message.go_away.time_left, draft.phase)
             if message.tool_call and message.tool_call.function_calls:
                 responses = []
                 events = []
@@ -314,6 +320,7 @@ async def receive_model(websocket, session, draft):
                     draft.prompt_has_audio = False
                 await websocket.send_json({"kind": "turn_done", "listen": draft.phase in LISTEN_PHASES})
         if not received:
+            LOGGER.warning("Gemini closed the live connection (phase=%s)", draft.phase)
             return
 
 
@@ -345,10 +352,18 @@ async def run_live(websocket, init):
                 asyncio.create_task(receive_phone(websocket, session, draft)),
                 asyncio.create_task(receive_model(websocket, session, draft)),
             ]
+            started = time.monotonic()
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                ended = "phone" if tasks[0] in done else "gemini"
+                LOGGER.info("Voice session ended by %s after %.0fs (phase=%s, confirmed=%s)",
+                            ended, time.monotonic() - started, draft.phase, draft.confirmed)
                 for task in done:
                     task.result()
+                if ended == "gemini" and not (draft.confirmed and not draft.full_report):
+                    # The phone is still connected, so say why instead of closing silently.
+                    await websocket.send_json({"kind": "error",
+                                               "message": "The live voice session ended. Tap the mic to continue."})
             finally:
                 for task in tasks:
                     task.cancel()
@@ -390,7 +405,8 @@ async def voice(websocket: WebSocket):
             await asyncio.wait_for(run_live(websocket, init), timeout=SESSION_SECONDS)
         except WebSocketDisconnect:
             return
-        except (asyncio.TimeoutError, ValueError):
+        except (asyncio.TimeoutError, ValueError) as error:
+            LOGGER.warning("Voice session stopped (%s)", type(error).__name__)
             await websocket.send_json({"kind": "error", "message": "The live session ended. Tap the mic to start again."})
         except Exception as error:
             status = getattr(error, "code", None) or getattr(getattr(error, "response", None), "status_code", None)
