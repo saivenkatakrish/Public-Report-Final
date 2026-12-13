@@ -41,7 +41,10 @@ is a pothole to report. Do not infer a pothole from a different complaint. Do no
 Use remember_issue only when the resident has described an actual pothole they want to report.
 Use propose_landmark for the location they supplied. Ask for a clearer landmark if needed. Never invent road
 names, ward details or GPS coordinates. If they reject a location without a replacement, call clear_landmark.
-Read the location back and wait for explicit confirmation on a later turn before calling confirm_landmark.
+At the address step, keep the current complaint. Never restart the report or ask for the complaint again.
+After propose_landmark succeeds, say only: "I heard [landmark]. Is that correct?" in the resident's language.
+Wait for their answer. On a clear yes, call confirm_landmark immediately. Do not read back the address again.
+If they correct it, propose the new landmark and ask for confirmation again. Keep each reply to one short sentence.
 A question, an ambiguous answer or background speech never counts as confirmation.
 Do not ask for a name, phone number, Aadhaar number, password or other unrelated personal details.
 The phone owns the camera, evidence verification, and report submission. Never say the report was saved or filed.
@@ -134,6 +137,8 @@ class Draft:
             return {"ok": False, "reason": "This location is already confirmed."}
         args = args or {}
         if name == "remember_issue":
+            if self.landmark:
+                return {"ok": False, "reason": "Keep the current report. Confirm or correct its landmark."}
             description = clean(args.get("description"), 1000)
             language = args.get("language")
             if not description or not isinstance(language, str) or language not in LANGUAGES:
@@ -143,9 +148,10 @@ class Draft:
             landmark = clean(args.get("landmark"), 300)
             if not self.description or len(landmark) < 3:
                 return {"ok": False, "reason": "Collect the pothole description and a specific landmark."}
-            self.landmark = landmark
-            self.prompt_delivered = self.landmark_readback_audio = False
-            self.resident_spoke_after_readback = False
+            if landmark.casefold() != self.landmark.casefold():
+                self.landmark = landmark
+                self.prompt_delivered = self.landmark_readback_audio = False
+                self.resident_spoke_after_readback = False
         elif name == "clear_landmark":
             self.landmark = ""
             self.prompt_delivered = self.landmark_readback_audio = False
@@ -325,12 +331,16 @@ async def run_live(websocket, init):
     async with genai.Client(api_key=API_KEY, http_options={"api_version": "v1beta"}).aio as client:
         async with client.live.connect(model=MODEL, config=settings(draft, preferred)) as session:
             await websocket.send_json({"kind": "ready", "fullReport": draft.full_report})
-            if not draft.description:
-                await session.send_realtime_input(
-                    text="APP EVENT session_started. Greet the resident briefly in their preferred language "
-                         "if known; otherwise use simple English. Ask what pothole they want to report. "
-                         "This is an opening prompt, not a resident complaint."
-                )
+            if draft.landmark:
+                opening = "Read back the saved landmark in one short sentence and ask if it is correct."
+            elif draft.description:
+                opening = "Ask only for the road or a nearby landmark for the existing complaint."
+            else:
+                opening = "Greet the resident briefly and ask what pothole they want to report."
+            await session.send_realtime_input(
+                text=f"APP EVENT session_started. {opening} Use the preferred language if known; "
+                     "otherwise use simple English. This is an app event, not a resident complaint."
+            )
             tasks = [
                 asyncio.create_task(receive_phone(websocket, session, draft)),
                 asyncio.create_task(receive_model(websocket, session, draft)),
